@@ -314,7 +314,12 @@ type Session struct {
 	Proto      string
 
 	lastActivity atomic.Int64
-	msgCount     atomic.Int64
+	// lastInbound is updated only when a frame is received from the peer, so
+	// the liveness watchdog can tell a half-open link (underlying network
+	// changed, packets black-holed) from a link that is merely idle.
+	lastInbound     atomic.Int64
+	livenessTimeout atomic.Int64
+	msgCount        atomic.Int64
 
 	// limiter optionally shapes outbound DATA frames (nil = unshaped).
 	limiter Limiter
@@ -401,12 +406,19 @@ func (s *Session) writeFrame(typ byte, id uint32, payload []byte) error {
 func (s *Session) Run() error {
 	defer s.Close()
 	for {
+		// Read deadline兜底：一旦对端在 livenessTimeout 内完全静默（包括不回
+		// ping），这里会返回超时错误并关闭会话，而不是永远阻塞在 ReadFrame。
+		if d := time.Duration(s.livenessTimeout.Load()); d > 0 && s.conn != nil {
+			_ = s.conn.SetReadDeadline(time.Now().Add(d))
+		}
 		f, err := s.dec.ReadFrame()
 		if err != nil {
 			s.closeErr = err
 			return err
 		}
-		s.lastActivity.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		s.lastActivity.Store(now)
+		s.lastInbound.Store(now)
 		switch f.Type {
 		case TypeAuth:
 			s.handleAuth(f.Payload)
@@ -642,6 +654,54 @@ func (s *Session) KeepAlive(every time.Duration) {
 			return
 		case <-t.C:
 			if err := s.enc.WriteFrameAndFlush(TypePing, 0, nil); err != nil {
+				// A failed write means the stream is already unusable; close
+				// explicitly so the owning connector reconnects right away.
+				_ = s.Close()
+				return
+			}
+		}
+	}
+}
+
+// SetLivenessTimeout enables dead-peer detection: the session is closed when
+// no frame has been received for longer than d, and Run() additionally arms a
+// read deadline on the underlying connection. A live peer answers our 25s
+// ping with a pong, so real traffic never comes close to this window.
+func (s *Session) SetLivenessTimeout(d time.Duration) {
+	s.livenessTimeout.Store(int64(d))
+	if d > 0 && s.conn != nil {
+		// Apply to a read that may already be blocked in Run().
+		_ = s.conn.SetReadDeadline(time.Now().Add(d))
+	}
+}
+
+// WatchLiveness closes the session after timeout with no inbound frame. It
+// backs up the read deadline for connections where deadlines are not honoured
+// and guarantees a black-holed tunnel is torn down so the client reconnects.
+func (s *Session) WatchLiveness(timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	interval := timeout / 4
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval < 20*time.Millisecond {
+		interval = 20 * time.Millisecond
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.closedCh:
+			return
+		case <-t.C:
+			last := s.lastInbound.Load()
+			if last == 0 {
+				last = s.ConnectedAt.UnixNano()
+			}
+			if time.Since(time.Unix(0, last)) > timeout {
+				_ = s.Close()
 				return
 			}
 		}

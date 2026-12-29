@@ -163,8 +163,12 @@ func (s *Server) acceptLoop() {
 func (s *Server) handleConn(conn net.Conn) {
 	if tcp, ok := unwrapTCP(conn); ok {
 		_ = tcp.SetNoDelay(true)
-		_ = tcp.SetKeepAlive(true)
-		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
+		_ = tcp.SetKeepAliveConfig(net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     30 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		})
 	}
 	sess := mux.NewSession(conn, s.sealer, true)
 	sess.SetLimiter(s.cfg.Limiter)
@@ -203,7 +207,14 @@ func (s *Server) handleConn(conn net.Conn) {
 			_ = old.Close()
 		}
 		sess.ClientID = clientID
-		go sess.KeepAlive(25 * time.Second)
+		// Only enable dead-peer detection for MyTun v2 peers, which answer our
+		// pings; older Bi-Tunnel clients ignore unknown frame types and would
+		// otherwise be dropped while merely idle.
+		if strings.HasPrefix(sess.Proto, "mytun") {
+			sess.SetLivenessTimeout(livenessTimeout)
+			go sess.WatchLiveness(livenessTimeout)
+		}
+		go sess.KeepAlive(keepAliveInterval)
 		if s.OnSession != nil {
 			s.OnSession(sess)
 		}

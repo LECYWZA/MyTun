@@ -34,6 +34,13 @@ const (
 	StatusFailed     = "failed"
 )
 
+const (
+	keepAliveInterval = 25 * time.Second
+	// livenessTimeout bounds how long a session may go without any inbound
+	// frame before it is treated as dead and the client reconnects.
+	livenessTimeout = 60 * time.Second
+)
+
 // ClientConn is one supervised upstream link with automatic reconnect.
 type ClientConn struct {
 	cfg ClientConnConfig
@@ -187,7 +194,18 @@ func (c *ClientConn) dialAndServe() error {
 	if sni == "" {
 		sni = "mail.qq.com"
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{
+		Timeout: 10 * time.Second,
+		// Explicit TCP keepalive: idle 30s, then probe every 5s, give up after
+		// 3 failed probes (~45s), so a black-holed socket is reaped by the
+		// kernel well before the application-level liveness window.
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     30 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		},
+	}
 	raw, err := dialer.Dial("tcp", net.JoinHostPort(c.cfg.TunnelHost, fmt.Sprint(c.cfg.TunnelPort)))
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
@@ -263,7 +281,14 @@ func (c *ClientConn) dialAndServe() error {
 	c.retryAt = time.Time{}
 	c.mu.Unlock()
 	c.setStatus(StatusConnected, "")
-	go sess.KeepAlive(25 * time.Second)
+	// A healthy server answers every ping, so 60s of complete silence means
+	// the tunnel is half-open: a TCP socket that still looks ESTAB locally
+	// while packets are black-holed (e.g. aTrust reconnected and dropped the
+	// inner TCP session). Tear it down so loop() redials instead of staying
+	// "connected" forever with every channel timing out.
+	sess.SetLivenessTimeout(livenessTimeout)
+	go sess.KeepAlive(keepAliveInterval)
+	go sess.WatchLiveness(livenessTimeout)
 	if c.OnSession != nil {
 		c.OnSession(sess)
 	}

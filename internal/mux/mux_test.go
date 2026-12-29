@@ -219,6 +219,75 @@ func TestBacklogAppliesBackpressure(t *testing.T) {
 	}
 }
 
+// TestLivenessDetectsBlackHole: when the peer stops answering frames while the
+// TCP connection stays open (no FIN/RST — the half-open tunnel left behind
+// after the underlying network reconnects and packets are black-holed), the
+// session must be torn down by liveness detection so the owner can reconnect.
+func TestLivenessDetectsBlackHole(t *testing.T) {
+	sealer, err := NewSealer(DeriveKey("pw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The peer accepts and then never reads or writes a single frame.
+	peer := <-accepted
+	defer peer.Close()
+	defer raw.Close()
+
+	cli := NewSession(raw, sealer, false)
+	cli.SetLivenessTimeout(300 * time.Millisecond)
+	go cli.KeepAlive(50 * time.Millisecond)
+	go cli.WatchLiveness(300 * time.Millisecond)
+	runDone := make(chan error, 1)
+	go func() { runDone <- cli.Run() }()
+
+	select {
+	case <-cli.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("black-holed session was not closed by liveness detection")
+	}
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not return after the session was closed")
+	}
+}
+
+// TestLivenessKeepsHealthySession: a peer that answers pings keeps the session
+// alive well past the liveness window.
+func TestLivenessKeepsHealthySession(t *testing.T) {
+	srv, cli := pipePair(t, "pw")
+	defer srv.Close()
+	defer cli.Close()
+
+	const timeout = 500 * time.Millisecond
+	cli.SetLivenessTimeout(timeout)
+	go cli.KeepAlive(50 * time.Millisecond)
+	go cli.WatchLiveness(timeout)
+	go srv.KeepAlive(50 * time.Millisecond)
+
+	select {
+	case <-cli.Done():
+		t.Fatal("healthy session was closed by liveness detection")
+	case <-time.After(3 * timeout):
+	}
+}
+
 // TestBacklogTimeoutDropsStuckChannel: a consumer that never reads must not
 // wedge the session forever.
 func TestBacklogTimeoutDropsStuckChannel(t *testing.T) {

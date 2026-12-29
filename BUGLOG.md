@@ -71,3 +71,19 @@ marked done.
 | 容量估计快速衰减 | 空闲时每 250ms 乘 0.995，几秒内从 11 Mbps 掉到 4 Mbps | 改为记录近期峰值、仅在 5 分钟无新峰值后才以 0.9995 缓慢衰减 |
 | 单条流也被估计值卡住 | 单流被限到过期的低估计值，长传输被限速 | 自动模式下**单条流不限速**（无竞争就让 TCP 决定），固定模式仍按用户设定执行 |
 | 探测收敛太慢 | 从低估计升到真实带宽需 1 分钟以上 | 探测步长 1.02→1.15，实测 3.1→6.2→12.6 Gbps，数秒内收敛 |
+
+## 补充：隧道「假连接」不自愈（用户反馈后排查）
+
+现象：底层网络被重配（IPv6 前缀变化 → `networkctl reconfigure`、Wi-Fi 重连）后，aTrust 下层会话重建，MyTun 到远端的 TCP 变成黑洞（本地仍 ESTAB，无 FIN/RST），但控制台一直显示 `connected`，10800 代理请求全部超时，必须手动重启容器才恢复。
+
+根因：`KeepAlive` 每 25 秒只发 ping，从不校验是否有任何入站帧；`Run()` 的 `ReadFrame` 没有读超时，对端静默时永久阻塞；TCP keepalive 只设了 30s idle（探测间隔/次数沿用系统默认），死连接长时间不会被发现。`ClientConn.loop()` 本就带 3 秒自动重连，但会话永远不结束，重连逻辑永远不触发。
+
+| 缺陷 | 修复 |
+|---|---|
+| 只发 ping 不验回包 | 新增 `Session.SetLivenessTimeout` + `WatchLiveness`：60 秒内无任何入站帧即关闭会话 |
+| `Run()` 读循环无超时 | 启用 liveness 后在每次读帧前设置 `SetReadDeadline`（60 秒），超时由 `Run()` 返回错误并关闭会话 |
+| TCP keepalive 探测过慢 | 客户端 `net.Dialer` 与服务端均显式设置 idle 30s / interval 5s / count 3 |
+| ping 写失败未关闭会话 | `KeepAlive` 写失败时显式 `Close()` |
+| 服务端残留假在线客户端 | 仅对 MyTun v2 对端（`proto` 以 `mytun` 开头）启用同样的 60 秒失活关闭，兼容旧版响应 |
+
+测试：`TestLivenessDetectsBlackHole`（对端不回包时 300ms 窗口内自动关闭）与 `TestLivenessKeepsHealthySession`（正常互回 ping 的会话不被误杀）。
